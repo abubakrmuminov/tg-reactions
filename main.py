@@ -1,0 +1,619 @@
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import questionary
+from rich.console import Console
+from rich.panel import Panel
+from telethon import types
+
+from config import (
+    BASE_DIR,
+    export_accounts_to_file,
+    format_account_label,
+    import_accounts_from_file,
+    load_accounts,
+    load_config,
+    load_reaction_history,
+    save_config,
+)
+from tg_client import (
+    REACTION_CATEGORIES,
+    add_account_interactive,
+    fetch_channel_reactions_preview,
+    filter_reactions_by_category,
+    import_account_by_session,
+    logout_and_delete_accounts,
+    normalize_channel_link,
+    parse_post_link,
+    react_to_channel_posts,
+    react_to_single_post,
+    remove_reactions_by_target,
+    remove_reactions_from_records,
+)
+
+console = Console()
+
+
+async def ensure_api_credentials() -> tuple[int, str] | None:
+    """Ensure api_id and api_hash are configured, prompting the user if missing."""
+    config = load_config()
+    api_id = config.get("api_id")
+    api_hash = config.get("api_hash")
+
+    if isinstance(api_id, int) and isinstance(api_hash, str) and api_hash.strip():
+        return api_id, api_hash.strip()
+
+    console.print(
+        Panel(
+            "Для работы с Telegram API нужны [bold]api_id[/bold] и [bold]api_hash[/bold].\n"
+            "Их можно получить на сайте [link=https://my.telegram.org]https://my.telegram.org[/link] (раздел API development tools).",
+            title="Настройка Telegram API",
+            border_style="cyan",
+        )
+    )
+
+    raw_id = await questionary.text(
+        "Введите api_id:",
+        validate=lambda v: v.strip().isdigit() or "api_id должен быть числом",
+    ).ask_async()
+    if not raw_id:
+        return None
+
+    raw_hash = await questionary.text(
+        "Введите api_hash:",
+        validate=lambda v: len(v.strip()) > 0 or "api_hash не может быть пустым",
+    ).ask_async()
+    if not raw_hash:
+        return None
+
+    api_id = int(raw_id.strip())
+    api_hash = raw_hash.strip()
+    save_config({"api_id": api_id, "api_hash": api_hash})
+    console.print("[green]Настройки API сохранены в config.json.[/green]")
+    return api_id, api_hash
+
+
+async def configure_api_menu() -> None:
+    """Allow updating api_id and api_hash."""
+    config = load_config()
+    current_id = str(config.get("api_id", ""))
+    current_hash = str(config.get("api_hash", ""))
+
+    raw_id = await questionary.text(
+        "Введите новый api_id:",
+        default=current_id,
+        validate=lambda v: v.strip().isdigit() or "api_id должен быть числом",
+    ).ask_async()
+    if not raw_id:
+        return
+
+    raw_hash = await questionary.text(
+        "Введите новый api_hash:",
+        default=current_hash,
+        validate=lambda v: len(v.strip()) > 0 or "api_hash не может быть пустым",
+    ).ask_async()
+    if not raw_hash:
+        return
+
+    save_config({"api_id": int(raw_id.strip()), "api_hash": raw_hash.strip()})
+    console.print("[green]Настройки API обновлены.[/green]")
+
+
+async def select_accounts_prompt(accounts: list[dict[str, Any]], title: str) -> list[dict[str, Any]]:
+    """Prompt the user to select one or more accounts via checkboxes."""
+    choices = [
+        questionary.Choice(title=format_account_label(acc), value=acc)
+        for acc in accounts
+    ]
+    selected = await questionary.checkbox(
+        title,
+        choices=choices,
+        instruction="(Пробел — выбрать/снять, A — выбрать все, Enter — подтвердить)",
+    ).ask_async()
+    return selected or []
+
+
+async def choose_reaction_mode(
+    api_id: int,
+    api_hash: str,
+    selected_accounts: list[dict[str, Any]],
+    target: str | types.PeerChannel,
+    msg_id: int | None = None,
+    post_count: int = 5,
+) -> tuple[bool, types.TypeReaction | None, str | None]:
+    """
+    Ask the user whether to send random reactions, reactions by category,
+    or a single specific reaction for all selected accounts.
+    Returns (confirmed, fixed_reaction, category_key).
+    """
+    mode = await questionary.select(
+        "Как ставить реакции?",
+        choices=[
+            questionary.Choice(
+                "🎲 Случайная (сначала премиум, иначе обычная положительная/нейтральная)",
+                value="random",
+            ),
+            questionary.Choice(
+                "📂 По категориям (выбрать тематику реакций)",
+                value="category",
+            ),
+            questionary.Choice(
+                "🎯 Выбрать одну реакцию (все аккаунты поставят её)",
+                value="specific",
+            ),
+            questionary.Choice("↩️ Отмена", value="cancel"),
+        ],
+    ).ask_async()
+
+    if mode is None or mode == "cancel":
+        return False, None, None
+
+    if mode == "random":
+        return True, None, None
+
+    console.print("[cyan]Загружаю доступные реакции канала...[/cyan]")
+    custom_pool, standard_pool, custom_alts = await fetch_channel_reactions_preview(
+        api_id=api_id,
+        api_hash=api_hash,
+        selected_accounts=selected_accounts,
+        target=target,
+        console=console,
+        msg_id=msg_id,
+        post_count=post_count,
+    )
+
+    if not custom_pool and not standard_pool:
+        console.print("[yellow]Не удалось получить доступные реакции для этого канала.[/yellow]")
+        return False, None, None
+
+    if mode == "category":
+        cat_choices: list[questionary.Choice] = []
+        if custom_pool:
+            cat_choices.append(
+                questionary.Choice(
+                    f"⭐ Премиум / кастомные ({len(custom_pool)} шт.)",
+                    value="custom",
+                )
+            )
+        for key, (title, emojis) in REACTION_CATEGORIES.items():
+            matched_std, _ = filter_reactions_by_category(standard_pool, custom_pool, key)
+            if matched_std:
+                preview = " ".join(
+                    r.emoticon for r in matched_std[:6] if isinstance(r, types.ReactionEmoji)
+                )
+                cat_choices.append(
+                    questionary.Choice(f"{title} ({preview})", value=key)
+                )
+
+        if not cat_choices:
+            console.print("[yellow]В этом канале нет реакций, подходящих под категории.[/yellow]")
+            return False, None, None
+
+        chosen_cat = await questionary.select(
+            "Выберите категорию реакций:",
+            choices=cat_choices,
+        ).ask_async()
+        if chosen_cat is None:
+            return False, None, None
+        return True, None, chosen_cat
+
+    choices: list[questionary.Choice] = []
+    for r in custom_pool:
+        alt = custom_alts.get(r.document_id, "⭐") if isinstance(r, types.ReactionCustomEmoji) else "⭐"
+        doc_id = r.document_id if isinstance(r, types.ReactionCustomEmoji) else ""
+        choices.append(questionary.Choice(f"⭐ {alt} (премиум, id:{doc_id})", value=r))
+
+    for r in standard_pool:
+        emoji = r.emoticon if isinstance(r, types.ReactionEmoji) else str(r)
+        choices.append(questionary.Choice(emoji, value=r))
+
+    chosen = await questionary.select(
+        "Выберите реакцию (её поставят все выбранные аккаунты):",
+        choices=choices,
+    ).ask_async()
+
+    if chosen is None:
+        return False, None, None
+
+    return True, chosen, None
+
+
+async def handle_choose_channel(api_id: int, api_hash: str) -> None:
+    """Handle the 'Выбрать канал' flow."""
+    accounts = load_accounts()
+    if not accounts:
+        console.print("[yellow]Нет добавленных аккаунтов. Сначала добавьте хотя бы один аккаунт.[/yellow]")
+        return
+
+    channel_link = await questionary.text(
+        "Введите ссылку на канал (например, https://t.me/channelname или @channelname):"
+    ).ask_async()
+    if not channel_link or not channel_link.strip():
+        console.print("[yellow]Отменено.[/yellow]")
+        return
+
+    target = normalize_channel_link(channel_link)
+    if not target:
+        console.print("[red]Некорректная ссылка на канал.[/red]")
+        return
+
+    selected_accounts = await select_accounts_prompt(
+        accounts, "Выберите аккаунты для постановки реакций:"
+    )
+    if not selected_accounts:
+        console.print("[yellow]Аккаунты не выбраны.[/yellow]")
+        return
+
+    raw_count = await questionary.text(
+        "Сколько последних постов обработать?",
+        default="5",
+        validate=lambda v: (v.strip().isdigit() and int(v.strip()) > 0)
+        or "Введите положительное целое число",
+    ).ask_async()
+    if not raw_count:
+        console.print("[yellow]Отменено.[/yellow]")
+        return
+
+    post_count = int(raw_count.strip())
+    ok, fixed_reaction, category_key = await choose_reaction_mode(
+        api_id=api_id,
+        api_hash=api_hash,
+        selected_accounts=selected_accounts,
+        target=target,
+        post_count=post_count,
+    )
+    if not ok:
+        console.print("[yellow]Отменено.[/yellow]")
+        return
+
+    console.print()
+    await react_to_channel_posts(
+        api_id=api_id,
+        api_hash=api_hash,
+        selected_accounts=selected_accounts,
+        channel_link=channel_link.strip(),
+        post_count=post_count,
+        console=console,
+        fixed_reaction=fixed_reaction,
+        category_key=category_key,
+    )
+
+
+async def handle_choose_post(api_id: int, api_hash: str) -> None:
+    """Handle the 'Выбрать пост' flow."""
+    accounts = load_accounts()
+    if not accounts:
+        console.print("[yellow]Нет добавленных аккаунтов. Сначала добавьте хотя бы один аккаунт.[/yellow]")
+        return
+
+    post_link = await questionary.text(
+        "Введите ссылку на пост (например, https://t.me/channelname/123):"
+    ).ask_async()
+    if not post_link or not post_link.strip():
+        console.print("[yellow]Отменено.[/yellow]")
+        return
+
+    parsed = parse_post_link(post_link)
+    if not parsed:
+        console.print(
+            "[red]Не удалось распознать ссылку на пост. Формат: https://t.me/channelname/123 или https://t.me/c/123456789/123[/red]"
+        )
+        return
+
+    target, msg_id = parsed
+    selected_accounts = await select_accounts_prompt(
+        accounts, "Выберите аккаунты для постановки реакции:"
+    )
+    if not selected_accounts:
+        console.print("[yellow]Аккаунты не выбраны.[/yellow]")
+        return
+
+    ok, fixed_reaction, category_key = await choose_reaction_mode(
+        api_id=api_id,
+        api_hash=api_hash,
+        selected_accounts=selected_accounts,
+        target=target,
+        msg_id=msg_id,
+    )
+    if not ok:
+        console.print("[yellow]Отменено.[/yellow]")
+        return
+
+    console.print()
+    await react_to_single_post(
+        api_id=api_id,
+        api_hash=api_hash,
+        selected_accounts=selected_accounts,
+        target=target,
+        msg_id=msg_id,
+        console=console,
+        fixed_reaction=fixed_reaction,
+        category_key=category_key,
+    )
+
+
+async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
+    """Handle the 'Убрать реакции' flow."""
+    sub_action = await questionary.select(
+        "Откуда убрать реакции?",
+        choices=[
+            questionary.Choice("🕘 С постов, куда мы ставили раньше (из истории)", value="history"),
+            questionary.Choice("🔗 Указать ссылку на пост или канал вручную", value="manual"),
+            questionary.Choice("↩️ Назад", value="back"),
+        ],
+    ).ask_async()
+
+    if sub_action is None or sub_action == "back":
+        return
+
+    if sub_action == "history":
+        history = load_reaction_history()
+        if not history:
+            console.print("[yellow]История поставленных реакций пока пуста.[/yellow]")
+            return
+
+        grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for rec in history:
+            t = str(rec.get("target", ""))
+            mid = rec.get("msg_id")
+            if t and isinstance(mid, int):
+                grouped.setdefault((t, mid), []).append(rec)
+
+        if not grouped:
+            console.print("[yellow]В истории нет корректных записей.[/yellow]")
+            return
+
+        choices: list[questionary.Choice] = []
+        for (t, mid), recs in reversed(list(grouped.items())):
+            title = recs[0].get("channel_title") or t
+            link_hint = f"t.me/{t}/{mid}"
+            choices.append(
+                questionary.Choice(
+                    f"{title} | Пост #{mid} ({link_hint}) — {len(recs)} акк.",
+                    value=recs,
+                )
+            )
+
+        selected_groups = await questionary.checkbox(
+            "Выберите посты, с которых нужно убрать реакции:",
+            choices=choices,
+            instruction="(Пробел — выбрать/снять, A — выбрать все, Enter — подтвердить)",
+        ).ask_async()
+
+        if not selected_groups:
+            console.print("[yellow]Посты не выбраны.[/yellow]")
+            return
+
+        records_to_clear = [rec for group in selected_groups for rec in group]
+        console.print()
+        await remove_reactions_from_records(api_id, api_hash, records_to_clear, console)
+        return
+
+    # Manual link mode (post link or channel link)
+    accounts = load_accounts()
+    if not accounts:
+        console.print("[yellow]Нет добавленных аккаунтов.[/yellow]")
+        return
+
+    raw_link = await questionary.text(
+        "Введите ссылку на пост (https://t.me/chan/123) или канал (https://t.me/chan):"
+    ).ask_async()
+    if not raw_link or not raw_link.strip():
+        console.print("[yellow]Отменено.[/yellow]")
+        return
+
+    parsed_post = parse_post_link(raw_link)
+    selected_accounts = await select_accounts_prompt(
+        accounts, "Выберите аккаунты, с которых нужно убрать реакции:"
+    )
+    if not selected_accounts:
+        console.print("[yellow]Аккаунты не выбраны.[/yellow]")
+        return
+
+    if parsed_post:
+        target, msg_id = parsed_post
+        console.print()
+        await remove_reactions_by_target(
+            api_id=api_id,
+            api_hash=api_hash,
+            selected_accounts=selected_accounts,
+            target=target,
+            console=console,
+            msg_id=msg_id,
+        )
+    else:
+        target = normalize_channel_link(raw_link)
+        if not target:
+            console.print("[red]Некорректная ссылка.[/red]")
+            return
+        raw_count = await questionary.text(
+            "Со скольких последних постов убрать реакции?",
+            default="5",
+            validate=lambda v: (v.strip().isdigit() and int(v.strip()) > 0)
+            or "Введите положительное целое число",
+        ).ask_async()
+        if not raw_count:
+            console.print("[yellow]Отменено.[/yellow]")
+            return
+        console.print()
+        await remove_reactions_by_target(
+            api_id=api_id,
+            api_hash=api_hash,
+            selected_accounts=selected_accounts,
+            target=target,
+            console=console,
+            post_count=int(raw_count.strip()),
+        )
+
+
+async def handle_delete_accounts(api_id: int, api_hash: str) -> None:
+    """Handle the 'Удалить аккаунт' flow."""
+    accounts = load_accounts()
+    if not accounts:
+        console.print("[yellow]Список аккаунтов пуст.[/yellow]")
+        return
+
+    selected_accounts = await select_accounts_prompt(
+        accounts, "Выберите аккаунты, с которых нужно выйти и удалить:"
+    )
+    if not selected_accounts:
+        console.print("[yellow]Аккаунты не выбраны.[/yellow]")
+        return
+
+    confirmed = await questionary.confirm(
+        f"Выйти из выбранных аккаунтов ({len(selected_accounts)} шт.) и удалить их токены?",
+        default=False,
+    ).ask_async()
+    if not confirmed:
+        console.print("[yellow]Отменено.[/yellow]")
+        return
+
+    await logout_and_delete_accounts(
+        api_id=api_id,
+        api_hash=api_hash,
+        selected_accounts=selected_accounts,
+        console=console,
+    )
+
+
+async def handle_import_export(api_id: int, api_hash: str) -> None:
+    """Handle the 'Импорт / экспорт аккаунтов' submenu."""
+    sub_action = await questionary.select(
+        "Импорт / экспорт аккаунтов:",
+        choices=[
+            questionary.Choice("📤 Экспортировать аккаунты в файл", value="export_file"),
+            questionary.Choice("📥 Импортировать аккаунты из файла", value="import_file"),
+            questionary.Choice("🔑 Импортировать по StringSession", value="import_session"),
+            questionary.Choice("↩️ Назад", value="back"),
+        ],
+    ).ask_async()
+
+    if sub_action is None or sub_action == "back":
+        return
+
+    if sub_action == "export_file":
+        accounts = load_accounts()
+        if not accounts:
+            console.print("[yellow]Нет аккаунтов для экспорта.[/yellow]")
+            return
+
+        selected = await select_accounts_prompt(
+            accounts, "Выберите аккаунты для экспорта:"
+        )
+        if not selected:
+            console.print("[yellow]Аккаунты не выбраны.[/yellow]")
+            return
+
+        default_path = str(BASE_DIR / "accounts_export.json")
+        raw_path = await questionary.text(
+            "Путь к файлу для сохранения:",
+            default=default_path,
+        ).ask_async()
+        if not raw_path or not raw_path.strip():
+            console.print("[yellow]Отменено.[/yellow]")
+            return
+
+        out_path = Path(raw_path.strip().strip('"').strip("'")).expanduser()
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            export_accounts_to_file(selected, out_path)
+            console.print(
+                f"[green]Экспортировано аккаунтов: {len(selected)} -> {out_path}[/green]"
+            )
+        except Exception as exc:
+            console.print(f"[red]Ошибка при экспорте: {exc}[/red]")
+
+    elif sub_action == "import_file":
+        raw_path = await questionary.text(
+            "Введите путь к JSON-файлу (можно перетащить файл в терминал):"
+        ).ask_async()
+        if not raw_path or not raw_path.strip():
+            console.print("[yellow]Отменено.[/yellow]")
+            return
+
+        in_path = Path(raw_path.strip().strip('"').strip("'")).expanduser()
+        if not in_path.is_file():
+            console.print(f"[red]Файл не найден: {in_path}[/red]")
+            return
+
+        try:
+            imported, skipped = import_accounts_from_file(in_path)
+            console.print(
+                f"[green]Импортировано/обновлено аккаунтов: {imported}[/green]"
+                + (f" [yellow](пропущено некорректных: {skipped})[/yellow]" if skipped else "")
+            )
+        except Exception as exc:
+            console.print(f"[red]Ошибка при импорте: {exc}[/red]")
+
+    elif sub_action == "import_session":
+        session_str = await questionary.text(
+            "Вставьте строку Telethon StringSession:"
+        ).ask_async()
+        if not session_str or not session_str.strip():
+            console.print("[yellow]Отменено.[/yellow]")
+            return
+
+        await import_account_by_session(api_id, api_hash, session_str, console)
+
+
+async def main() -> None:
+    console.print(
+        Panel.fit(
+            "[bold cyan]Telegram Reactions Manager[/bold cyan]\n"
+            "[dim]Управление аккаунтами и рандомные реакции без подписки[/dim]",
+            border_style="cyan",
+        )
+    )
+
+    creds = await ensure_api_credentials()
+    if not creds:
+        console.print("[red]Без api_id и api_hash работа невозможна. Выход.[/red]")
+        return
+
+    while True:
+        creds = await ensure_api_credentials()
+        if not creds:
+            break
+        api_id, api_hash = creds
+        accounts = load_accounts()
+
+        console.print(f"\n[dim]Сохранено аккаунтов: {len(accounts)}[/dim]")
+        action = await questionary.select(
+            "Выберите действие:",
+            choices=[
+                questionary.Choice("➕ Добавить аккаунт", value="add"),
+                questionary.Choice("📢 Выбрать канал", value="channel"),
+                questionary.Choice("📌 Выбрать пост", value="post"),
+                questionary.Choice("🧹 Убрать реакции", value="remove_reactions"),
+                questionary.Choice("📦 Импорт / экспорт аккаунтов", value="import_export"),
+                questionary.Choice("🗑 Удалить аккаунт", value="delete"),
+                questionary.Choice("⚙️ Настройки API", value="settings"),
+                questionary.Choice("🚪 Выход", value="exit"),
+            ],
+        ).ask_async()
+
+        if action is None or action == "exit":
+            console.print("[cyan]До свидания![/cyan]")
+            break
+        elif action == "add":
+            await add_account_interactive(api_id, api_hash, console)
+        elif action == "channel":
+            await handle_choose_channel(api_id, api_hash)
+        elif action == "post":
+            await handle_choose_post(api_id, api_hash)
+        elif action == "remove_reactions":
+            await handle_remove_reactions(api_id, api_hash)
+        elif action == "import_export":
+            await handle_import_export(api_id, api_hash)
+        elif action == "delete":
+            await handle_delete_accounts(api_id, api_hash)
+        elif action == "settings":
+            await configure_api_menu()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Программа прервана пользователем.[/yellow]")

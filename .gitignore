@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+config.json
+accounts.json
+reaction_history.json
+*.session
