@@ -654,6 +654,27 @@ async def _send_reaction_for_post(
             return False
 
 
+async def _sleep_human_post_delay(post_idx: int, total_posts: int) -> None:
+    """Sleep a randomized human-like interval between posts."""
+    if post_idx >= total_posts - 1:
+        return
+    delay = random.uniform(1.2, 3.5)
+    if random.random() < 0.2:
+        delay += random.uniform(1.5, 4.0)
+    await asyncio.sleep(delay)
+
+
+async def _sleep_between_accounts(acc_idx: int, total_accounts: int, console: Console) -> None:
+    """Sleep a randomized delay between accounts so they don't all hit Telegram at once."""
+    if acc_idx >= total_accounts - 1:
+        return
+    delay = random.uniform(3.0, 8.5)
+    if random.random() < 0.2:
+        delay += random.uniform(2.0, 5.0)
+    console.print(f"[dim]⏳ Пауза {delay:.1f} сек. перед следующим аккаунтом...[/dim]")
+    await asyncio.sleep(delay)
+
+
 async def _run_reactions_for_accounts(
     api_id: int,
     api_hash: str,
@@ -669,7 +690,10 @@ async def _run_reactions_for_accounts(
     Send reactions from `selected_accounts` to either a single `msg_id` or last `post_count` posts
     without subscribing to the channel.
     """
-    for acc in selected_accounts:
+    accounts_order = list(selected_accounts)
+    random.shuffle(accounts_order)
+
+    for acc_idx, acc in enumerate(accounts_order):
         label = format_account_label(acc)
         session_str = acc.get("session", "")
         if not session_str:
@@ -766,7 +790,7 @@ async def _run_reactions_for_accounts(
 
             success_count = 0
             local_custom = list(active_custom)
-            for post in posts:
+            for post_idx, post in enumerate(posts):
                 try:
                     ok = await _send_reaction_for_post(
                         client=client,
@@ -797,7 +821,7 @@ async def _run_reactions_for_accounts(
                 except Exception as exc:
                     console.print(f"  [red]✗[/red] Пост #{post.id}: {exc}")
 
-                await asyncio.sleep(random.uniform(0.5, 1.2))
+                await _sleep_human_post_delay(post_idx, len(posts))
 
             console.print(
                 f"[bold green]{label}: готово ({success_count}/{len(posts)} реакций).[/bold green]"
@@ -806,6 +830,8 @@ async def _run_reactions_for_accounts(
             console.print(f"[red]{label}: ошибка подключения: {exc}[/red]")
         finally:
             await client.disconnect()
+
+        await _sleep_between_accounts(acc_idx, len(accounts_order), console)
 
 
 async def react_to_channel_posts(
@@ -888,8 +914,10 @@ async def remove_reactions_from_records(
             grouped.setdefault(uid, []).append(rec)
 
     cleared_records: list[dict[str, Any]] = []
+    grouped_items = list(grouped.items())
+    random.shuffle(grouped_items)
 
-    for uid, user_records in grouped.items():
+    for acc_idx, (uid, user_records) in enumerate(grouped_items):
         acc = accounts_by_id.get(uid)
         if not acc or not acc.get("session"):
             console.print(
@@ -908,7 +936,7 @@ async def remove_reactions_from_records(
             entity_cache: dict[str, Any] = {}
             removed_count = 0
 
-            for rec in user_records:
+            for rec_idx, rec in enumerate(user_records):
                 target_str = str(rec.get("target", ""))
                 msg_id = rec.get("msg_id")
                 if not target_str or not isinstance(msg_id, int):
@@ -946,7 +974,7 @@ async def remove_reactions_from_records(
                 except Exception as exc:
                     console.print(f"  [red]✗[/red] Пост #{msg_id}: {exc}")
 
-                await asyncio.sleep(random.uniform(0.4, 1.0))
+                await _sleep_human_post_delay(rec_idx, len(user_records))
 
             console.print(
                 f"[bold green]{label}: убрано реакций: {removed_count}/{len(user_records)}.[/bold green]"
@@ -955,6 +983,8 @@ async def remove_reactions_from_records(
             console.print(f"[red]{label}: ошибка подключения: {exc}[/red]")
         finally:
             await client.disconnect()
+
+        await _sleep_between_accounts(acc_idx, len(grouped_items), console)
 
     if cleared_records:
         remove_reaction_records(cleared_records)
@@ -975,8 +1005,10 @@ async def remove_reactions_by_target(
     """
     target_str = _target_to_str(target)
     cleared_records: list[dict[str, Any]] = []
+    accounts_order = list(selected_accounts)
+    random.shuffle(accounts_order)
 
-    for acc in selected_accounts:
+    for acc_idx, acc in enumerate(accounts_order):
         label = format_account_label(acc)
         session_str = acc.get("session", "")
         if not session_str:
@@ -1014,7 +1046,7 @@ async def remove_reactions_by_target(
                 continue
 
             removed_count = 0
-            for pid in post_ids:
+            for pid_idx, pid in enumerate(post_ids):
                 try:
                     await client(
                         functions.messages.SendReactionRequest(
@@ -1037,7 +1069,7 @@ async def remove_reactions_by_target(
                 except Exception as exc:
                     console.print(f"  [red]✗[/red] Пост #{pid}: {exc}")
 
-                await asyncio.sleep(random.uniform(0.4, 1.0))
+                await _sleep_human_post_delay(pid_idx, len(post_ids))
 
             console.print(
                 f"[bold green]{label}: убрано реакций: {removed_count}/{len(post_ids)}.[/bold green]"
@@ -1046,6 +1078,8 @@ async def remove_reactions_by_target(
             console.print(f"[red]{label}: ошибка подключения: {exc}[/red]")
         finally:
             await client.disconnect()
+
+        await _sleep_between_accounts(acc_idx, len(accounts_order), console)
 
     if cleared_records:
         remove_reaction_records(cleared_records)
