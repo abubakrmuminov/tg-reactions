@@ -655,22 +655,22 @@ async def _send_reaction_for_post(
 
 
 async def _sleep_human_post_delay(post_idx: int, total_posts: int) -> None:
-    """Sleep a randomized human-like interval between posts."""
+    """Sleep a short randomized interval between posts."""
     if post_idx >= total_posts - 1:
         return
-    delay = random.uniform(1.2, 3.5)
-    if random.random() < 0.2:
-        delay += random.uniform(1.5, 4.0)
+    delay = random.uniform(0.6, 1.8)
+    if random.random() < 0.1:
+        delay += random.uniform(0.8, 1.6)
     await asyncio.sleep(delay)
 
 
 async def _sleep_between_accounts(acc_idx: int, total_accounts: int, console: Console) -> None:
-    """Sleep a randomized delay between accounts so they don't all hit Telegram at once."""
+    """Sleep a short randomized delay between accounts."""
     if acc_idx >= total_accounts - 1:
         return
-    delay = random.uniform(3.0, 8.5)
-    if random.random() < 0.2:
-        delay += random.uniform(2.0, 5.0)
+    delay = random.uniform(1.2, 3.2)
+    if random.random() < 0.1:
+        delay += random.uniform(1.0, 2.2)
     console.print(f"[dim]⏳ Пауза {delay:.1f} сек. перед следующим аккаунтом...[/dim]")
     await asyncio.sleep(delay)
 
