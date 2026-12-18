@@ -28,8 +28,10 @@ from tg_client import (
     parse_post_link,
     react_to_channel_posts,
     react_to_single_post,
+    reaction_key,
     remove_reactions_by_target,
     remove_reactions_from_records,
+    str_to_target,
 )
 
 console = Console()
@@ -114,6 +116,23 @@ async def select_accounts_prompt(accounts: list[dict[str, Any]], title: str) -> 
     return selected or []
 
 
+def _build_reaction_choices(
+    custom_pool: list[types.TypeReaction],
+    standard_pool: list[types.TypeReaction],
+    custom_alts: dict[int, str],
+) -> list[questionary.Choice]:
+    """Build questionary Choice items for custom and standard reactions."""
+    choices: list[questionary.Choice] = []
+    for r in custom_pool:
+        alt = custom_alts.get(r.document_id, "⭐") if isinstance(r, types.ReactionCustomEmoji) else "⭐"
+        doc_id = r.document_id if isinstance(r, types.ReactionCustomEmoji) else ""
+        choices.append(questionary.Choice(f"⭐ {alt} (премиум, id:{doc_id})", value=r))
+    for r in standard_pool:
+        emoji = r.emoticon if isinstance(r, types.ReactionEmoji) else str(r)
+        choices.append(questionary.Choice(emoji, value=r))
+    return choices
+
+
 async def choose_reaction_mode(
     api_id: int,
     api_hash: str,
@@ -121,11 +140,11 @@ async def choose_reaction_mode(
     target: str | types.PeerChannel,
     msg_id: int | None = None,
     post_count: int = 5,
-) -> tuple[bool, types.TypeReaction | None, str | None]:
+) -> tuple[bool, types.TypeReaction | None, str | None, set[tuple[str, Any]] | None]:
     """
-    Ask the user whether to send random reactions, reactions by category,
-    or a single specific reaction for all selected accounts.
-    Returns (confirmed, fixed_reaction, category_key).
+    Ask the user whether to send random reactions, random with exclusions,
+    reactions by category, or a single specific reaction for all selected accounts.
+    Returns (confirmed, fixed_reaction, category_key, excluded_keys).
     """
     mode = await questionary.select(
         "Как ставить реакции?",
@@ -133,6 +152,10 @@ async def choose_reaction_mode(
             questionary.Choice(
                 "🎲 Случайная (сначала премиум, иначе обычная положительная/нейтральная)",
                 value="random",
+            ),
+            questionary.Choice(
+                "🚫 Случайная с исключениями (все кроме выбранных)",
+                value="exclude",
             ),
             questionary.Choice(
                 "📂 По категориям (выбрать тематику реакций)",
@@ -147,10 +170,10 @@ async def choose_reaction_mode(
     ).ask_async()
 
     if mode is None or mode == "cancel":
-        return False, None, None
+        return False, None, None, None
 
     if mode == "random":
-        return True, None, None
+        return True, None, None, None
 
     console.print("[cyan]Загружаю доступные реакции канала...[/cyan]")
     custom_pool, standard_pool, custom_alts = await fetch_channel_reactions_preview(
@@ -165,7 +188,22 @@ async def choose_reaction_mode(
 
     if not custom_pool and not standard_pool:
         console.print("[yellow]Не удалось получить доступные реакции для этого канала.[/yellow]")
-        return False, None, None
+        return False, None, None, None
+
+    if mode == "exclude":
+        choices = _build_reaction_choices(custom_pool, standard_pool, custom_alts)
+        excluded = await questionary.checkbox(
+            "Выберите реакции, которые нужно ИСКЛЮЧИТЬ из случайного выбора:",
+            choices=choices,
+            instruction="(Пробел — исключить/вернуть, Enter — подтвердить)",
+        ).ask_async()
+        if excluded is None:
+            return False, None, None, None
+        excluded_keys = {reaction_key(r) for r in excluded}
+        if len(excluded_keys) >= len(custom_pool) + len(standard_pool):
+            console.print("[yellow]Вы исключили все доступные реакции.[/yellow]")
+            return False, None, None, None
+        return True, None, None, excluded_keys
 
     if mode == "category":
         cat_choices: list[questionary.Choice] = []
@@ -188,35 +226,26 @@ async def choose_reaction_mode(
 
         if not cat_choices:
             console.print("[yellow]В этом канале нет реакций, подходящих под категории.[/yellow]")
-            return False, None, None
+            return False, None, None, None
 
         chosen_cat = await questionary.select(
             "Выберите категорию реакций:",
             choices=cat_choices,
         ).ask_async()
         if chosen_cat is None:
-            return False, None, None
-        return True, None, chosen_cat
+            return False, None, None, None
+        return True, None, chosen_cat, None
 
-    choices: list[questionary.Choice] = []
-    for r in custom_pool:
-        alt = custom_alts.get(r.document_id, "⭐") if isinstance(r, types.ReactionCustomEmoji) else "⭐"
-        doc_id = r.document_id if isinstance(r, types.ReactionCustomEmoji) else ""
-        choices.append(questionary.Choice(f"⭐ {alt} (премиум, id:{doc_id})", value=r))
-
-    for r in standard_pool:
-        emoji = r.emoticon if isinstance(r, types.ReactionEmoji) else str(r)
-        choices.append(questionary.Choice(emoji, value=r))
-
+    choices = _build_reaction_choices(custom_pool, standard_pool, custom_alts)
     chosen = await questionary.select(
         "Выберите реакцию (её поставят все выбранные аккаунты):",
         choices=choices,
     ).ask_async()
 
     if chosen is None:
-        return False, None, None
+        return False, None, None, None
 
-    return True, chosen, None
+    return True, chosen, None, None
 
 
 async def handle_choose_channel(api_id: int, api_hash: str) -> None:
@@ -256,7 +285,7 @@ async def handle_choose_channel(api_id: int, api_hash: str) -> None:
         return
 
     post_count = int(raw_count.strip())
-    ok, fixed_reaction, category_key = await choose_reaction_mode(
+    ok, fixed_reaction, category_key, excluded_keys = await choose_reaction_mode(
         api_id=api_id,
         api_hash=api_hash,
         selected_accounts=selected_accounts,
@@ -277,6 +306,7 @@ async def handle_choose_channel(api_id: int, api_hash: str) -> None:
         console=console,
         fixed_reaction=fixed_reaction,
         category_key=category_key,
+        excluded_keys=excluded_keys,
     )
 
 
@@ -309,7 +339,7 @@ async def handle_choose_post(api_id: int, api_hash: str) -> None:
         console.print("[yellow]Аккаунты не выбраны.[/yellow]")
         return
 
-    ok, fixed_reaction, category_key = await choose_reaction_mode(
+    ok, fixed_reaction, category_key, excluded_keys = await choose_reaction_mode(
         api_id=api_id,
         api_hash=api_hash,
         selected_accounts=selected_accounts,
@@ -330,15 +360,112 @@ async def handle_choose_post(api_id: int, api_hash: str) -> None:
         console=console,
         fixed_reaction=fixed_reaction,
         category_key=category_key,
+        excluded_keys=excluded_keys,
     )
 
 
-async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
-    """Handle the 'Убрать реакции' flow."""
-    sub_action = await questionary.select(
-        "Откуда убрать реакции?",
+async def _ask_remove_or_replace_options(
+    api_id: int,
+    api_hash: str,
+    preview_accounts: list[dict[str, Any]],
+    preview_target: str | types.PeerChannel,
+    preview_msg_id: int | None = None,
+) -> tuple[bool, str, types.TypeReaction | None, types.TypeReaction | None]:
+    """
+    Ask whether to remove all reactions, remove only a specific reaction,
+    or replace reactions (with random or a chosen reaction).
+    Returns (confirmed, action, match_reaction, replace_with_fixed).
+    """
+    op = await questionary.select(
+        "Что сделать с реакциями?",
         choices=[
-            questionary.Choice("🕘 С постов, куда мы ставили раньше (из истории)", value="history"),
+            questionary.Choice("🗑 Удалить все реакции", value="remove_all"),
+            questionary.Choice(
+                "🎯 Удалить только конкретную реакцию (у тех аккаунтов, кто её поставил)",
+                value="remove_specific",
+            ),
+            questionary.Choice("🔄 Заменить реакцию", value="replace"),
+            questionary.Choice("↩️ Отмена", value="cancel"),
+        ],
+    ).ask_async()
+
+    if op is None or op == "cancel":
+        return False, "remove", None, None
+
+    if op == "remove_all":
+        return True, "remove", None, None
+
+    console.print("[cyan]Загружаю доступные реакции канала...[/cyan]")
+    custom_pool, standard_pool, custom_alts = await fetch_channel_reactions_preview(
+        api_id=api_id,
+        api_hash=api_hash,
+        selected_accounts=preview_accounts,
+        target=preview_target,
+        console=console,
+        msg_id=preview_msg_id,
+    )
+    choices = _build_reaction_choices(custom_pool, standard_pool, custom_alts)
+    if not choices:
+        console.print("[yellow]Не удалось загрузить реакции канала.[/yellow]")
+        return False, "remove", None, None
+
+    if op == "remove_specific":
+        chosen_match = await questionary.select(
+            "Какую реакцию удалить (только аккаунты с ней удалят её)?",
+            choices=choices,
+        ).ask_async()
+        if chosen_match is None:
+            return False, "remove", None, None
+        return True, "remove", chosen_match, None
+
+    # op == "replace"
+    which = await questionary.select(
+        "Какие реакции заменять?",
+        choices=[
+            questionary.Choice("Все наши реакции на выбранных постах", value="any"),
+            questionary.Choice("Только конкретную реакцию (у аккаунтов, кто поставил её)", value="specific"),
+        ],
+    ).ask_async()
+    if which is None:
+        return False, "replace", None, None
+
+    match_reaction: types.TypeReaction | None = None
+    if which == "specific":
+        match_reaction = await questionary.select(
+            "Какую реакцию заменить?",
+            choices=choices,
+        ).ask_async()
+        if match_reaction is None:
+            return False, "replace", None, None
+
+    replace_mode = await questionary.select(
+        "На что заменить?",
+        choices=[
+            questionary.Choice("🎲 На случайную (из доступных в канале)", value="random"),
+            questionary.Choice("🎯 На конкретную реакцию (выбрать)", value="specific"),
+        ],
+    ).ask_async()
+    if replace_mode is None:
+        return False, "replace", None, None
+
+    replace_with_fixed: types.TypeReaction | None = None
+    if replace_mode == "specific":
+        replace_with_fixed = await questionary.select(
+            "Выберите новую реакцию:",
+            choices=choices,
+        ).ask_async()
+        if replace_with_fixed is None:
+            return False, "replace", None, None
+
+    return True, "replace", match_reaction, replace_with_fixed
+
+
+async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
+    """Handle the 'Убрать / заменить реакции' flow."""
+    sub_action = await questionary.select(
+        "Выберите источник постов:",
+        choices=[
+            questionary.Choice("🕘 Посты, куда мы ставили раньше (из истории)", value="history"),
             questionary.Choice("🔗 Указать ссылку на пост или канал вручную", value="manual"),
             questionary.Choice("↩️ Назад", value="back"),
         ],
@@ -376,7 +503,7 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             )
 
         selected_groups = await questionary.checkbox(
-            "Выберите посты, с которых нужно убрать реакции:",
+            "Выберите посты:",
             choices=choices,
             instruction="(Пробел — выбрать/снять, A — выбрать все, Enter — подтвердить)",
         ).ask_async()
@@ -386,8 +513,40 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             return
 
         records_to_clear = [rec for group in selected_groups for rec in group]
+        accounts_by_id = {
+            acc.get("user_id"): acc for acc in load_accounts() if acc.get("user_id") is not None
+        }
+        preview_accs = [
+            accounts_by_id[rec["user_id"]]
+            for rec in records_to_clear
+            if rec.get("user_id") in accounts_by_id
+        ]
+        if not preview_accs:
+            console.print("[yellow]Нет сохранённых аккаунтов для выбранных записей.[/yellow]")
+            return
+
+        first_rec = records_to_clear[0]
+        ok, action, match_reaction, replace_with_fixed = await _ask_remove_or_replace_options(
+            api_id=api_id,
+            api_hash=api_hash,
+            preview_accounts=preview_accs,
+            preview_target=str_to_target(str(first_rec.get("target", ""))),
+            preview_msg_id=first_rec.get("msg_id"),
+        )
+        if not ok:
+            console.print("[yellow]Отменено.[/yellow]")
+            return
+
         console.print()
-        await remove_reactions_from_records(api_id, api_hash, records_to_clear, console)
+        await remove_reactions_from_records(
+            api_id=api_id,
+            api_hash=api_hash,
+            records=records_to_clear,
+            console=console,
+            action=action,
+            match_reaction=match_reaction,
+            replace_with_fixed=replace_with_fixed,
+        )
         return
 
     # Manual link mode (post link or channel link)
@@ -405,7 +564,7 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
 
     parsed_post = parse_post_link(raw_link)
     selected_accounts = await select_accounts_prompt(
-        accounts, "Выберите аккаунты, с которых нужно убрать реакции:"
+        accounts, "Выберите аккаунты:"
     )
     if not selected_accounts:
         console.print("[yellow]Аккаунты не выбраны.[/yellow]")
@@ -413,6 +572,17 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
 
     if parsed_post:
         target, msg_id = parsed_post
+        ok, action, match_reaction, replace_with_fixed = await _ask_remove_or_replace_options(
+            api_id=api_id,
+            api_hash=api_hash,
+            preview_accounts=selected_accounts,
+            preview_target=target,
+            preview_msg_id=msg_id,
+        )
+        if not ok:
+            console.print("[yellow]Отменено.[/yellow]")
+            return
+
         console.print()
         await remove_reactions_by_target(
             api_id=api_id,
@@ -421,6 +591,9 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             target=target,
             console=console,
             msg_id=msg_id,
+            action=action,
+            match_reaction=match_reaction,
+            replace_with_fixed=replace_with_fixed,
         )
     else:
         target = normalize_channel_link(raw_link)
@@ -428,7 +601,7 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             console.print("[red]Некорректная ссылка.[/red]")
             return
         raw_count = await questionary.text(
-            "Со скольких последних постов убрать реакции?",
+            "Сколько последних постов обработать?",
             default="5",
             validate=lambda v: (v.strip().isdigit() and int(v.strip()) > 0)
             or "Введите положительное целое число",
@@ -436,6 +609,17 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
         if not raw_count:
             console.print("[yellow]Отменено.[/yellow]")
             return
+
+        ok, action, match_reaction, replace_with_fixed = await _ask_remove_or_replace_options(
+            api_id=api_id,
+            api_hash=api_hash,
+            preview_accounts=selected_accounts,
+            preview_target=target,
+        )
+        if not ok:
+            console.print("[yellow]Отменено.[/yellow]")
+            return
+
         console.print()
         await remove_reactions_by_target(
             api_id=api_id,
@@ -444,6 +628,9 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             target=target,
             console=console,
             post_count=int(raw_count.strip()),
+            action=action,
+            match_reaction=match_reaction,
+            replace_with_fixed=replace_with_fixed,
         )
 
 
@@ -585,7 +772,7 @@ async def main() -> None:
                 questionary.Choice("➕ Добавить аккаунт", value="add"),
                 questionary.Choice("📢 Выбрать канал", value="channel"),
                 questionary.Choice("📌 Выбрать пост", value="post"),
-                questionary.Choice("🧹 Убрать реакции", value="remove_reactions"),
+                questionary.Choice("🧹 Убрать / заменить реакции", value="remove_reactions"),
                 questionary.Choice("📦 Импорт / экспорт аккаунтов", value="import_export"),
                 questionary.Choice("🗑 Удалить аккаунт", value="delete"),
                 questionary.Choice("⚙️ Настройки API", value="settings"),

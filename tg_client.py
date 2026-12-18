@@ -128,6 +128,9 @@ def _str_to_target(raw: str) -> str | types.PeerChannel:
     return raw
 
 
+str_to_target = _str_to_target
+
+
 async def add_account_interactive(api_id: int, api_hash: str, console: Console) -> bool:
     """Walk the user through logging into a Telegram account and save its session token."""
     phone = await questionary.text(
@@ -362,13 +365,30 @@ async def _get_channel_reaction_pools(
     return standard, custom, reactions_limit
 
 
-def _reaction_key(reaction: types.TypeReaction) -> tuple[str, Any]:
+def reaction_key(reaction: types.TypeReaction) -> tuple[str, Any]:
     """Return a hashable key for comparing Telethon reaction objects."""
     if isinstance(reaction, types.ReactionEmoji):
         return ("emoji", reaction.emoticon)
     if isinstance(reaction, types.ReactionCustomEmoji):
         return ("custom", reaction.document_id)
     return ("other", str(reaction))
+
+
+_reaction_key = reaction_key
+
+
+def _get_my_chosen_reactions(post: types.Message) -> list[types.TypeReaction]:
+    """Return reactions placed by the currently authorized account on `post`."""
+    chosen: list[types.TypeReaction] = []
+    msg_reactions = getattr(post, "reactions", None)
+    if not msg_reactions or not getattr(msg_reactions, "results", None):
+        return chosen
+    for rc in msg_reactions.results:
+        if getattr(rc, "chosen_order", None) is not None:
+            r = getattr(rc, "reaction", None)
+            if isinstance(r, (types.ReactionEmoji, types.ReactionCustomEmoji)):
+                chosen.append(r)
+    return chosen
 
 
 def _extract_post_reactions(post: types.Message) -> list[types.TypeReaction]:
@@ -517,26 +537,31 @@ def _pick_existing_reaction(
     existing_on_post: list[types.TypeReaction],
     custom_pool: list[types.TypeReaction],
     standard_pool: list[types.TypeReaction],
+    excluded_keys: set[tuple[str, Any]] | None = None,
 ) -> types.TypeReaction | None:
     """Pick a reaction already present on the post, preferring our allowed pools."""
     if not existing_on_post:
         return None
+    excl = excluded_keys or set()
+    allowed_existing = [r for r in existing_on_post if _reaction_key(r) not in excl]
+    candidates = allowed_existing if allowed_existing else existing_on_post
+
     custom_keys = {_reaction_key(r) for r in custom_pool}
     std_keys = {_reaction_key(r) for r in standard_pool}
 
-    in_custom = [r for r in existing_on_post if _reaction_key(r) in custom_keys]
+    in_custom = [r for r in candidates if _reaction_key(r) in custom_keys]
     if in_custom:
         return random.choice(in_custom)
 
-    in_std = [r for r in existing_on_post if _reaction_key(r) in std_keys]
+    in_std = [r for r in candidates if _reaction_key(r) in std_keys]
     if in_std:
         return random.choice(in_std)
 
-    non_hate = _filter_positive_reactions(existing_on_post)
+    non_hate = _filter_positive_reactions(candidates)
     if non_hate:
         return random.choice(non_hate)
 
-    return random.choice(existing_on_post)
+    return random.choice(candidates)
 
 
 async def _send_reaction_for_post(
@@ -549,6 +574,7 @@ async def _send_reaction_for_post(
     fixed_reaction: types.TypeReaction | None,
     custom_alts: dict[int, str],
     console: Console,
+    excluded_keys: set[tuple[str, Any]] | None = None,
 ) -> bool:
     """
     Send a reaction to a single post, respecting the channel's `reactions_limit` per post.
@@ -561,7 +587,7 @@ async def _send_reaction_for_post(
     if fixed_reaction is not None:
         chosen = fixed_reaction
     elif at_limit:
-        chosen = _pick_existing_reaction(existing_on_post, custom_pool, standard_pool)
+        chosen = _pick_existing_reaction(existing_on_post, custom_pool, standard_pool, excluded_keys)
         if chosen is None:
             console.print(f"  [red]✗[/red] Пост #{post_id}: достигнут лимит реакций ({reactions_limit}), нет подходящих.")
             return False
@@ -601,7 +627,7 @@ async def _send_reaction_for_post(
         except Exception:
             pass
 
-        fallback = _pick_existing_reaction(existing_on_post, custom_pool, standard_pool)
+        fallback = _pick_existing_reaction(existing_on_post, custom_pool, standard_pool, excluded_keys)
         if fallback is None:
             console.print(f"  [red]✗[/red] Пост #{post_id}: лимит реакций ({reactions_limit}) исчерпан.")
             return False
@@ -685,6 +711,7 @@ async def _run_reactions_for_accounts(
     msg_id: int | None = None,
     fixed_reaction: types.TypeReaction | None = None,
     category_key: str | None = None,
+    excluded_keys: set[tuple[str, Any]] | None = None,
 ) -> None:
     """
     Send reactions from `selected_accounts` to either a single `msg_id` or last `post_count` posts
@@ -756,6 +783,14 @@ async def _run_reactions_for_accounts(
             else:
                 active_standard, active_custom = positive_standard, custom_pool
 
+            if excluded_keys:
+                active_standard = [
+                    r for r in active_standard if _reaction_key(r) not in excluded_keys
+                ]
+                active_custom = [
+                    r for r in active_custom if _reaction_key(r) not in excluded_keys
+                ]
+
             if fixed_reaction is None and not active_custom and not active_standard:
                 console.print(
                     f"[yellow]{label}: в канале нет доступных реакций для выбранного режима.[/yellow]"
@@ -767,6 +802,11 @@ async def _run_reactions_for_accounts(
             elif category_key is not None:
                 cat_title = "⭐ Премиум / кастомные" if category_key == "custom" else REACTION_CATEGORIES.get(category_key, (category_key,))[0]
                 mode_info = f"категория «{cat_title}» (лимит на пост: {reactions_limit})"
+            elif excluded_keys:
+                mode_info = (
+                    f"случайная с исключениями (премиум: {len(active_custom)}, "
+                    f"обычных: {len(active_standard)}, лимит: {reactions_limit})"
+                )
             else:
                 mode_info = (
                     f"кастомных/премиум: {len(active_custom)} (в приоритете), "
@@ -802,6 +842,7 @@ async def _run_reactions_for_accounts(
                         fixed_reaction=fixed_reaction,
                         custom_alts=custom_alts,
                         console=console,
+                        excluded_keys=excluded_keys,
                     )
                     if ok:
                         success_count += 1
@@ -843,6 +884,7 @@ async def react_to_channel_posts(
     console: Console,
     fixed_reaction: types.TypeReaction | None = None,
     category_key: str | None = None,
+    excluded_keys: set[tuple[str, Any]] | None = None,
 ) -> None:
     """
     Send reactions from `selected_accounts` to the last `post_count` posts
@@ -862,6 +904,7 @@ async def react_to_channel_posts(
         post_count=post_count,
         fixed_reaction=fixed_reaction,
         category_key=category_key,
+        excluded_keys=excluded_keys,
     )
 
 
@@ -874,6 +917,7 @@ async def react_to_single_post(
     console: Console,
     fixed_reaction: types.TypeReaction | None = None,
     category_key: str | None = None,
+    excluded_keys: set[tuple[str, Any]] | None = None,
 ) -> None:
     """
     Send reactions from `selected_accounts` to a specific post `msg_id`
@@ -888,7 +932,69 @@ async def react_to_single_post(
         msg_id=msg_id,
         fixed_reaction=fixed_reaction,
         category_key=category_key,
+        excluded_keys=excluded_keys,
     )
+
+
+async def _apply_remove_or_replace_for_post(
+    client: TelegramClient,
+    entity: Any,
+    post: types.Message,
+    action: str,
+    match_key: tuple[str, Any] | None,
+    replace_with_fixed: types.TypeReaction | None,
+    custom_pool: list[types.TypeReaction],
+    standard_pool: list[types.TypeReaction],
+    reactions_limit: int,
+    custom_alts: dict[int, str],
+    title_prefix: str,
+    console: Console,
+) -> bool:
+    """
+    Remove or replace the current account's reaction on `post`.
+    If `match_key` is set, only acts when the account placed that specific reaction.
+    Returns True if the post's reaction was removed/replaced.
+    """
+    post_id = post.id
+    my_reactions = _get_my_chosen_reactions(post)
+
+    if match_key is not None:
+        if not any(_reaction_key(r) == match_key for r in my_reactions):
+            console.print(f"  [dim]— {title_prefix}Пост #{post_id}: другая реакция или реакции нет, пропуск[/dim]")
+            return False
+    elif action == "replace" and not my_reactions:
+        console.print(f"  [dim]— {title_prefix}Пост #{post_id}: реакции нет, пропуск[/dim]")
+        return False
+
+    if action == "remove":
+        await client(
+            functions.messages.SendReactionRequest(
+                peer=entity,
+                msg_id=post_id,
+                reaction=[],
+            )
+        )
+        console.print(f"  [green]✓[/green] {title_prefix}Пост #{post_id}: реакция убрана")
+        return True
+
+    # action == "replace"
+    my_keys = {_reaction_key(r) for r in my_reactions}
+    avail_custom = [r for r in custom_pool if _reaction_key(r) not in my_keys]
+    avail_std = [r for r in standard_pool if _reaction_key(r) not in my_keys]
+
+    ok = await _send_reaction_for_post(
+        client=client,
+        entity=entity,
+        post=post,
+        custom_pool=avail_custom,
+        standard_pool=avail_std,
+        reactions_limit=reactions_limit,
+        fixed_reaction=replace_with_fixed,
+        custom_alts=custom_alts,
+        console=console,
+        excluded_keys=my_keys,
+    )
+    return ok
 
 
 async def remove_reactions_from_records(
@@ -896,10 +1002,13 @@ async def remove_reactions_from_records(
     api_hash: str,
     records: list[dict[str, Any]],
     console: Console,
+    action: str = "remove",
+    match_reaction: types.TypeReaction | None = None,
+    replace_with_fixed: types.TypeReaction | None = None,
 ) -> None:
     """
-    Remove previously placed reactions for the given history records
-    using `SendReactionRequest(..., reaction=[])`.
+    Remove or replace previously placed reactions for the given history records.
+    If `match_reaction` is provided, only accounts that placed that reaction will act.
     """
     accounts_by_id = {
         acc.get("user_id"): acc
@@ -916,6 +1025,7 @@ async def remove_reactions_from_records(
     cleared_records: list[dict[str, Any]] = []
     grouped_items = list(grouped.items())
     random.shuffle(grouped_items)
+    match_key = _reaction_key(match_reaction) if match_reaction is not None else None
 
     for acc_idx, (uid, user_records) in enumerate(grouped_items):
         acc = accounts_by_id.get(uid)
@@ -934,7 +1044,8 @@ async def remove_reactions_from_records(
                 continue
 
             entity_cache: dict[str, Any] = {}
-            removed_count = 0
+            pool_cache: dict[str, tuple[list[types.TypeReaction], list[types.TypeReaction], int, dict[int, str]]] = {}
+            done_count = 0
 
             for rec_idx, rec in enumerate(user_records):
                 target_str = str(rec.get("target", ""))
@@ -954,17 +1065,38 @@ async def remove_reactions_from_records(
                     continue
 
                 try:
-                    await client(
-                        functions.messages.SendReactionRequest(
-                            peer=entity,
-                            msg_id=msg_id,
-                            reaction=[],
-                        )
+                    msg = await client.get_messages(entity, ids=msg_id)
+                    if not msg or isinstance(msg, types.MessageService):
+                        continue
+
+                    if action == "replace" and target_str not in pool_cache:
+                        std_p, cust_p, r_lim = await _get_channel_reaction_pools(client, entity, [msg])
+                        pos_std = _filter_positive_reactions(std_p)
+                        c_alts = await _resolve_custom_emoji_alts(client, cust_p)
+                        pool_cache[target_str] = (cust_p, pos_std, r_lim, c_alts)
+
+                    cust_p, pos_std, r_lim, c_alts = pool_cache.get(
+                        target_str, ([], [], DEFAULT_MAX_REACTIONS_PER_POST, {})
                     )
-                    removed_count += 1
-                    cleared_records.append(rec)
                     title = rec.get("channel_title") or target_str
-                    console.print(f"  [green]✓[/green] {title} | Пост #{msg_id}: реакция убрана")
+                    ok = await _apply_remove_or_replace_for_post(
+                        client=client,
+                        entity=entity,
+                        post=msg,
+                        action=action,
+                        match_key=match_key,
+                        replace_with_fixed=replace_with_fixed,
+                        custom_pool=list(cust_p),
+                        standard_pool=pos_std,
+                        reactions_limit=r_lim,
+                        custom_alts=c_alts,
+                        title_prefix=f"{title} | ",
+                        console=console,
+                    )
+                    if ok:
+                        done_count += 1
+                        if action == "remove":
+                            cleared_records.append(rec)
                 except FloodWaitError as e:
                     console.print(f"  [yellow]⏳ FloodWait {e.seconds} сек. на посте #{msg_id}.[/yellow]")
                     if e.seconds <= 30:
@@ -976,8 +1108,9 @@ async def remove_reactions_from_records(
 
                 await _sleep_human_post_delay(rec_idx, len(user_records))
 
+            verb = "убрано" if action == "remove" else "заменено"
             console.print(
-                f"[bold green]{label}: убрано реакций: {removed_count}/{len(user_records)}.[/bold green]"
+                f"[bold green]{label}: {verb} реакций: {done_count}/{len(user_records)}.[/bold green]"
             )
         except Exception as exc:
             console.print(f"[red]{label}: ошибка подключения: {exc}[/red]")
@@ -998,15 +1131,19 @@ async def remove_reactions_by_target(
     console: Console,
     post_count: int | None = None,
     msg_id: int | None = None,
+    action: str = "remove",
+    match_reaction: types.TypeReaction | None = None,
+    replace_with_fixed: types.TypeReaction | None = None,
 ) -> None:
     """
-    Remove reactions placed by `selected_accounts` on a specific `msg_id`
+    Remove or replace reactions placed by `selected_accounts` on a specific `msg_id`
     or the last `post_count` posts of `target`.
     """
     target_str = _target_to_str(target)
     cleared_records: list[dict[str, Any]] = []
     accounts_order = list(selected_accounts)
     random.shuffle(accounts_order)
+    match_key = _reaction_key(match_reaction) if match_reaction is not None else None
 
     for acc_idx, acc in enumerate(accounts_order):
         label = format_account_label(acc)
@@ -1029,50 +1166,70 @@ async def remove_reactions_by_target(
                 console.print(f"[red]{label}: не удалось найти канал '{target}': {exc}[/red]")
                 continue
 
-            post_ids: list[int] = []
+            posts: list[types.Message] = []
             if msg_id is not None:
-                post_ids.append(msg_id)
+                msg = await client.get_messages(entity, ids=msg_id)
+                if msg and not isinstance(msg, types.MessageService):
+                    posts.append(msg)
             else:
                 limit = (post_count or 1) * 2
                 async for msg in client.iter_messages(entity, limit=limit):
                     if isinstance(msg, types.MessageService):
                         continue
-                    post_ids.append(msg.id)
-                    if len(post_ids) >= (post_count or 1):
+                    posts.append(msg)
+                    if len(posts) >= (post_count or 1):
                         break
 
-            if not post_ids:
+            if not posts:
                 console.print(f"[yellow]{label}: посты не найдены.[/yellow]")
                 continue
 
-            removed_count = 0
-            for pid_idx, pid in enumerate(post_ids):
+            cust_p: list[types.TypeReaction] = []
+            pos_std: list[types.TypeReaction] = []
+            r_lim = DEFAULT_MAX_REACTIONS_PER_POST
+            c_alts: dict[int, str] = {}
+            if action == "replace":
+                std_p, cust_p, r_lim = await _get_channel_reaction_pools(client, entity, posts)
+                pos_std = _filter_positive_reactions(std_p)
+                c_alts = await _resolve_custom_emoji_alts(client, cust_p)
+
+            done_count = 0
+            for pid_idx, post in enumerate(posts):
                 try:
-                    await client(
-                        functions.messages.SendReactionRequest(
-                            peer=entity,
-                            msg_id=pid,
-                            reaction=[],
-                        )
+                    ok = await _apply_remove_or_replace_for_post(
+                        client=client,
+                        entity=entity,
+                        post=post,
+                        action=action,
+                        match_key=match_key,
+                        replace_with_fixed=replace_with_fixed,
+                        custom_pool=list(cust_p),
+                        standard_pool=pos_std,
+                        reactions_limit=r_lim,
+                        custom_alts=c_alts,
+                        title_prefix="",
+                        console=console,
                     )
-                    removed_count += 1
-                    cleared_records.append(
-                        {"user_id": me.id, "target": target_str, "msg_id": pid}
-                    )
-                    console.print(f"  [green]✓[/green] Пост #{pid}: реакция убрана")
+                    if ok:
+                        done_count += 1
+                        if action == "remove":
+                            cleared_records.append(
+                                {"user_id": me.id, "target": target_str, "msg_id": post.id}
+                            )
                 except FloodWaitError as e:
-                    console.print(f"  [yellow]⏳ FloodWait {e.seconds} сек. на посте #{pid}.[/yellow]")
+                    console.print(f"  [yellow]⏳ FloodWait {e.seconds} сек. на посте #{post.id}.[/yellow]")
                     if e.seconds <= 30:
                         await asyncio.sleep(e.seconds + 1)
                     else:
                         break
                 except Exception as exc:
-                    console.print(f"  [red]✗[/red] Пост #{pid}: {exc}")
+                    console.print(f"  [red]✗[/red] Пост #{post.id}: {exc}")
 
-                await _sleep_human_post_delay(pid_idx, len(post_ids))
+                await _sleep_human_post_delay(pid_idx, len(posts))
 
+            verb = "убрано" if action == "remove" else "заменено"
             console.print(
-                f"[bold green]{label}: убрано реакций: {removed_count}/{len(post_ids)}.[/bold green]"
+                f"[bold green]{label}: {verb} реакций: {done_count}/{len(posts)}.[/bold green]"
             )
         except Exception as exc:
             console.print(f"[red]{label}: ошибка подключения: {exc}[/red]")
