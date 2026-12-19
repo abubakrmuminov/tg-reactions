@@ -701,6 +701,38 @@ async def _sleep_between_accounts(acc_idx: int, total_accounts: int, console: Co
     await asyncio.sleep(delay)
 
 
+def build_proportional_assignments(
+    weighted_reactions: list[tuple[types.TypeReaction, float]],
+    count: int,
+) -> list[types.TypeReaction]:
+    """
+    Distribute `count` slots across `weighted_reactions` using largest-remainder rounding,
+    then shuffle the resulting list so assignments are randomized across accounts.
+    """
+    if count <= 0 or not weighted_reactions:
+        return []
+    total_weight = sum(max(0.0, float(w)) for _, w in weighted_reactions)
+    if total_weight <= 0:
+        return [random.choice([r for r, _ in weighted_reactions]) for _ in range(count)]
+
+    exact_shares = [(r, (max(0.0, float(w)) / total_weight) * count) for r, w in weighted_reactions]
+    counts = [int(share) for _, share in exact_shares]
+    remainders = [
+        (share - int(share), random.random(), idx)
+        for idx, (_, share) in enumerate(exact_shares)
+    ]
+    remainder_slots = count - sum(counts)
+    remainders.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _, _, idx in remainders[:remainder_slots]:
+        counts[idx] += 1
+
+    result: list[types.TypeReaction] = []
+    for (r, _), qty in zip(weighted_reactions, counts):
+        result.extend([r] * qty)
+    random.shuffle(result)
+    return result
+
+
 async def _run_reactions_for_accounts(
     api_id: int,
     api_hash: str,
@@ -712,6 +744,8 @@ async def _run_reactions_for_accounts(
     fixed_reaction: types.TypeReaction | None = None,
     category_key: str | None = None,
     excluded_keys: set[tuple[str, Any]] | None = None,
+    weighted_reactions: list[tuple[types.TypeReaction, float]] | None = None,
+    use_proportions: bool = False,
 ) -> None:
     """
     Send reactions from `selected_accounts` to either a single `msg_id` or last `post_count` posts
@@ -719,6 +753,7 @@ async def _run_reactions_for_accounts(
     """
     accounts_order = list(selected_accounts)
     random.shuffle(accounts_order)
+    post_assignments: dict[int, list[types.TypeReaction]] = {}
 
     for acc_idx, acc in enumerate(accounts_order):
         label = format_account_label(acc)
@@ -791,7 +826,7 @@ async def _run_reactions_for_accounts(
                     r for r in active_custom if _reaction_key(r) not in excluded_keys
                 ]
 
-            if fixed_reaction is None and not active_custom and not active_standard:
+            if fixed_reaction is None and not weighted_reactions and not active_custom and not active_standard:
                 console.print(
                     f"[yellow]{label}: в канале нет доступных реакций для выбранного режима.[/yellow]"
                 )
@@ -799,6 +834,17 @@ async def _run_reactions_for_accounts(
 
             if fixed_reaction is not None:
                 mode_info = f"выбранная реакция: {_format_reaction(fixed_reaction, custom_alts)}"
+            elif weighted_reactions:
+                if len(weighted_reactions) == 1:
+                    mode_info = f"выбранная реакция: {_format_reaction(weighted_reactions[0][0], custom_alts)}"
+                elif use_proportions:
+                    parts = ", ".join(
+                        f"{_format_reaction(r, custom_alts)} ({w:g})" for r, w in weighted_reactions
+                    )
+                    mode_info = f"по пропорциям: {parts}"
+                else:
+                    parts = " ".join(_format_reaction(r, custom_alts) for r, _ in weighted_reactions)
+                    mode_info = f"случайно из выбранных: {parts}"
             elif category_key is not None:
                 cat_title = "⭐ Премиум / кастомные" if category_key == "custom" else REACTION_CATEGORIES.get(category_key, (category_key,))[0]
                 mode_info = f"категория «{cat_title}» (лимит на пост: {reactions_limit})"
@@ -831,6 +877,19 @@ async def _run_reactions_for_accounts(
             success_count = 0
             local_custom = list(active_custom)
             for post_idx, post in enumerate(posts):
+                chosen_fixed = fixed_reaction
+                if chosen_fixed is None and weighted_reactions:
+                    if len(weighted_reactions) == 1:
+                        chosen_fixed = weighted_reactions[0][0]
+                    elif use_proportions:
+                        if post.id not in post_assignments:
+                            post_assignments[post.id] = build_proportional_assignments(
+                                weighted_reactions, len(accounts_order)
+                            )
+                        chosen_fixed = post_assignments[post.id][acc_idx]
+                    else:
+                        chosen_fixed = random.choice([r for r, _ in weighted_reactions])
+
                 try:
                     ok = await _send_reaction_for_post(
                         client=client,
@@ -839,7 +898,7 @@ async def _run_reactions_for_accounts(
                         custom_pool=local_custom,
                         standard_pool=active_standard,
                         reactions_limit=reactions_limit,
-                        fixed_reaction=fixed_reaction,
+                        fixed_reaction=chosen_fixed,
                         custom_alts=custom_alts,
                         console=console,
                         excluded_keys=excluded_keys,
@@ -885,6 +944,8 @@ async def react_to_channel_posts(
     fixed_reaction: types.TypeReaction | None = None,
     category_key: str | None = None,
     excluded_keys: set[tuple[str, Any]] | None = None,
+    weighted_reactions: list[tuple[types.TypeReaction, float]] | None = None,
+    use_proportions: bool = False,
 ) -> None:
     """
     Send reactions from `selected_accounts` to the last `post_count` posts
@@ -905,6 +966,8 @@ async def react_to_channel_posts(
         fixed_reaction=fixed_reaction,
         category_key=category_key,
         excluded_keys=excluded_keys,
+        weighted_reactions=weighted_reactions,
+        use_proportions=use_proportions,
     )
 
 
@@ -918,6 +981,8 @@ async def react_to_single_post(
     fixed_reaction: types.TypeReaction | None = None,
     category_key: str | None = None,
     excluded_keys: set[tuple[str, Any]] | None = None,
+    weighted_reactions: list[tuple[types.TypeReaction, float]] | None = None,
+    use_proportions: bool = False,
 ) -> None:
     """
     Send reactions from `selected_accounts` to a specific post `msg_id`
@@ -933,6 +998,8 @@ async def react_to_single_post(
         fixed_reaction=fixed_reaction,
         category_key=category_key,
         excluded_keys=excluded_keys,
+        weighted_reactions=weighted_reactions,
+        use_proportions=use_proportions,
     )
 
 
@@ -997,6 +1064,28 @@ async def _apply_remove_or_replace_for_post(
     return ok
 
 
+def _resolve_weighted_choice(
+    weighted_reactions: list[tuple[types.TypeReaction, float]] | None,
+    use_proportions: bool,
+    post_assignments: dict[Any, list[types.TypeReaction]],
+    assignment_key: Any,
+    acc_idx: int,
+    total_accounts: int,
+) -> types.TypeReaction | None:
+    """Resolve the reaction to place for a specific account & post from weighted_reactions."""
+    if not weighted_reactions:
+        return None
+    if len(weighted_reactions) == 1:
+        return weighted_reactions[0][0]
+    if use_proportions:
+        if assignment_key not in post_assignments:
+            post_assignments[assignment_key] = build_proportional_assignments(
+                weighted_reactions, total_accounts
+            )
+        return post_assignments[assignment_key][acc_idx]
+    return random.choice([r for r, _ in weighted_reactions])
+
+
 async def remove_reactions_from_records(
     api_id: int,
     api_hash: str,
@@ -1005,6 +1094,8 @@ async def remove_reactions_from_records(
     action: str = "remove",
     match_reaction: types.TypeReaction | None = None,
     replace_with_fixed: types.TypeReaction | None = None,
+    weighted_reactions: list[tuple[types.TypeReaction, float]] | None = None,
+    use_proportions: bool = False,
 ) -> None:
     """
     Remove or replace previously placed reactions for the given history records.
@@ -1026,6 +1117,7 @@ async def remove_reactions_from_records(
     grouped_items = list(grouped.items())
     random.shuffle(grouped_items)
     match_key = _reaction_key(match_reaction) if match_reaction is not None else None
+    post_assignments: dict[Any, list[types.TypeReaction]] = {}
 
     for acc_idx, (uid, user_records) in enumerate(grouped_items):
         acc = accounts_by_id.get(uid)
@@ -1079,13 +1171,21 @@ async def remove_reactions_from_records(
                         target_str, ([], [], DEFAULT_MAX_REACTIONS_PER_POST, {})
                     )
                     title = rec.get("channel_title") or target_str
+                    target_fixed = replace_with_fixed or _resolve_weighted_choice(
+                        weighted_reactions,
+                        use_proportions,
+                        post_assignments,
+                        (target_str, msg_id),
+                        acc_idx,
+                        len(grouped_items),
+                    )
                     ok = await _apply_remove_or_replace_for_post(
                         client=client,
                         entity=entity,
                         post=msg,
                         action=action,
                         match_key=match_key,
-                        replace_with_fixed=replace_with_fixed,
+                        replace_with_fixed=target_fixed,
                         custom_pool=list(cust_p),
                         standard_pool=pos_std,
                         reactions_limit=r_lim,
@@ -1134,6 +1234,8 @@ async def remove_reactions_by_target(
     action: str = "remove",
     match_reaction: types.TypeReaction | None = None,
     replace_with_fixed: types.TypeReaction | None = None,
+    weighted_reactions: list[tuple[types.TypeReaction, float]] | None = None,
+    use_proportions: bool = False,
 ) -> None:
     """
     Remove or replace reactions placed by `selected_accounts` on a specific `msg_id`
@@ -1144,6 +1246,7 @@ async def remove_reactions_by_target(
     accounts_order = list(selected_accounts)
     random.shuffle(accounts_order)
     match_key = _reaction_key(match_reaction) if match_reaction is not None else None
+    post_assignments: dict[Any, list[types.TypeReaction]] = {}
 
     for acc_idx, acc in enumerate(accounts_order):
         label = format_account_label(acc)
@@ -1196,13 +1299,21 @@ async def remove_reactions_by_target(
             done_count = 0
             for pid_idx, post in enumerate(posts):
                 try:
+                    target_fixed = replace_with_fixed or _resolve_weighted_choice(
+                        weighted_reactions,
+                        use_proportions,
+                        post_assignments,
+                        post.id,
+                        acc_idx,
+                        len(accounts_order),
+                    )
                     ok = await _apply_remove_or_replace_for_post(
                         client=client,
                         entity=entity,
                         post=post,
                         action=action,
                         match_key=match_key,
-                        replace_with_fixed=replace_with_fixed,
+                        replace_with_fixed=target_fixed,
                         custom_pool=list(cust_p),
                         standard_pool=pos_std,
                         reactions_limit=r_lim,

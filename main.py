@@ -133,6 +133,88 @@ def _build_reaction_choices(
     return choices
 
 
+def parse_proportions(raw: str, expected_count: int) -> list[float] | None:
+    """
+    Parse a proportion string like '30/40/30', '50 50', or '2,1,1' into floats.
+    Returns None if invalid.
+    """
+    cleaned = raw.strip().replace("/", " ").replace(",", " ").replace(":", " ")
+    parts = [p for p in cleaned.split() if p]
+    if len(parts) != expected_count:
+        return None
+    weights: list[float] = []
+    for p in parts:
+        try:
+            val = float(p)
+        except ValueError:
+            return None
+        if val < 0:
+            return None
+        weights.append(val)
+    if sum(weights) <= 0:
+        return None
+    return weights
+
+
+async def _ask_multi_reaction_distribution(
+    choices: list[questionary.Choice],
+) -> tuple[list[tuple[types.TypeReaction, float]], bool] | None:
+    """
+    Let the user select 1 or more reactions, and if >=2, choose between
+    random distribution or custom proportions (e.g. 30/40/30).
+    Returns (weighted_reactions, use_proportions) or None if cancelled.
+    """
+    selected = await questionary.checkbox(
+        "Выберите одну или несколько реакций:",
+        choices=choices,
+        instruction="(Пробел — выбрать/снять, Enter — подтвердить)",
+    ).ask_async()
+
+    if not selected:
+        return None
+
+    if len(selected) == 1:
+        return [(selected[0], 1.0)], False
+
+    dist_mode = await questionary.select(
+        f"Выбрано реакций: {len(selected)}. Как распределять их между аккаунтами?",
+        choices=[
+            questionary.Choice("🎲 Случайно между выбранными", value="random"),
+            questionary.Choice("⚖️ По пропорциям (например, 30/40/30)", value="proportions"),
+        ],
+    ).ask_async()
+
+    if dist_mode is None:
+        return None
+
+    if dist_mode == "random":
+        return [(r, 1.0) for r in selected], False
+
+    labels_by_val = {c.value: c.title for c in choices}
+    ordered_desc = ", ".join(
+        f"{i + 1}) {labels_by_val.get(r, str(r))}" for i, r in enumerate(selected)
+    )
+    console.print(f"[cyan]Порядок выбранных реакций:[/cyan] {ordered_desc}")
+
+    example = "/".join(["50"] * len(selected)) if len(selected) == 2 else "/".join(["30"] * len(selected))
+    raw_weights = await questionary.text(
+        f"Введите пропорции через '/' или пробел (например {example}):",
+        validate=lambda v: (
+            parse_proportions(v, len(selected)) is not None
+            or f"Введите {len(selected)} неотрицательных чисел (сумма > 0), например {example}"
+        ),
+    ).ask_async()
+
+    if not raw_weights:
+        return None
+
+    weights = parse_proportions(raw_weights, len(selected))
+    if not weights:
+        return None
+
+    return list(zip(selected, weights)), True
+
+
 async def choose_reaction_mode(
     api_id: int,
     api_hash: str,
@@ -140,11 +222,18 @@ async def choose_reaction_mode(
     target: str | types.PeerChannel,
     msg_id: int | None = None,
     post_count: int = 5,
-) -> tuple[bool, types.TypeReaction | None, str | None, set[tuple[str, Any]] | None]:
+) -> tuple[
+    bool,
+    types.TypeReaction | None,
+    str | None,
+    set[tuple[str, Any]] | None,
+    list[tuple[types.TypeReaction, float]] | None,
+    bool,
+]:
     """
-    Ask the user whether to send random reactions, random with exclusions,
-    reactions by category, or a single specific reaction for all selected accounts.
-    Returns (confirmed, fixed_reaction, category_key, excluded_keys).
+    Ask the user how to place reactions (random, random with exclusions, category,
+    or 1+ chosen reactions with random/proportional distribution).
+    Returns (confirmed, fixed_reaction, category_key, excluded_keys, weighted_reactions, use_proportions).
     """
     mode = await questionary.select(
         "Как ставить реакции?",
@@ -162,7 +251,7 @@ async def choose_reaction_mode(
                 value="category",
             ),
             questionary.Choice(
-                "🎯 Выбрать одну реакцию (все аккаунты поставят её)",
+                "🎯 Выбрать реакции (одну, несколько рандомно или по пропорциям)",
                 value="specific",
             ),
             questionary.Choice("↩️ Отмена", value="cancel"),
@@ -170,10 +259,10 @@ async def choose_reaction_mode(
     ).ask_async()
 
     if mode is None or mode == "cancel":
-        return False, None, None, None
+        return False, None, None, None, None, False
 
     if mode == "random":
-        return True, None, None, None
+        return True, None, None, None, None, False
 
     console.print("[cyan]Загружаю доступные реакции канала...[/cyan]")
     custom_pool, standard_pool, custom_alts = await fetch_channel_reactions_preview(
@@ -188,7 +277,7 @@ async def choose_reaction_mode(
 
     if not custom_pool and not standard_pool:
         console.print("[yellow]Не удалось получить доступные реакции для этого канала.[/yellow]")
-        return False, None, None, None
+        return False, None, None, None, None, False
 
     if mode == "exclude":
         choices = _build_reaction_choices(custom_pool, standard_pool, custom_alts)
@@ -198,12 +287,12 @@ async def choose_reaction_mode(
             instruction="(Пробел — исключить/вернуть, Enter — подтвердить)",
         ).ask_async()
         if excluded is None:
-            return False, None, None, None
+            return False, None, None, None, None, False
         excluded_keys = {reaction_key(r) for r in excluded}
         if len(excluded_keys) >= len(custom_pool) + len(standard_pool):
             console.print("[yellow]Вы исключили все доступные реакции.[/yellow]")
-            return False, None, None, None
-        return True, None, None, excluded_keys
+            return False, None, None, None, None, False
+        return True, None, None, excluded_keys, None, False
 
     if mode == "category":
         cat_choices: list[questionary.Choice] = []
@@ -226,26 +315,23 @@ async def choose_reaction_mode(
 
         if not cat_choices:
             console.print("[yellow]В этом канале нет реакций, подходящих под категории.[/yellow]")
-            return False, None, None, None
+            return False, None, None, None, None, False
 
         chosen_cat = await questionary.select(
             "Выберите категорию реакций:",
             choices=cat_choices,
         ).ask_async()
         if chosen_cat is None:
-            return False, None, None, None
-        return True, None, chosen_cat, None
+            return False, None, None, None, None, False
+        return True, None, chosen_cat, None, None, False
 
     choices = _build_reaction_choices(custom_pool, standard_pool, custom_alts)
-    chosen = await questionary.select(
-        "Выберите реакцию (её поставят все выбранные аккаунты):",
-        choices=choices,
-    ).ask_async()
+    dist_res = await _ask_multi_reaction_distribution(choices)
+    if dist_res is None:
+        return False, None, None, None, None, False
 
-    if chosen is None:
-        return False, None, None, None
-
-    return True, chosen, None, None
+    weighted_reactions, use_proportions = dist_res
+    return True, None, None, None, weighted_reactions, use_proportions
 
 
 async def handle_choose_channel(api_id: int, api_hash: str) -> None:
@@ -285,7 +371,7 @@ async def handle_choose_channel(api_id: int, api_hash: str) -> None:
         return
 
     post_count = int(raw_count.strip())
-    ok, fixed_reaction, category_key, excluded_keys = await choose_reaction_mode(
+    ok, fixed_reaction, category_key, excluded_keys, weighted_reactions, use_proportions = await choose_reaction_mode(
         api_id=api_id,
         api_hash=api_hash,
         selected_accounts=selected_accounts,
@@ -307,6 +393,8 @@ async def handle_choose_channel(api_id: int, api_hash: str) -> None:
         fixed_reaction=fixed_reaction,
         category_key=category_key,
         excluded_keys=excluded_keys,
+        weighted_reactions=weighted_reactions,
+        use_proportions=use_proportions,
     )
 
 
@@ -339,7 +427,7 @@ async def handle_choose_post(api_id: int, api_hash: str) -> None:
         console.print("[yellow]Аккаунты не выбраны.[/yellow]")
         return
 
-    ok, fixed_reaction, category_key, excluded_keys = await choose_reaction_mode(
+    ok, fixed_reaction, category_key, excluded_keys, weighted_reactions, use_proportions = await choose_reaction_mode(
         api_id=api_id,
         api_hash=api_hash,
         selected_accounts=selected_accounts,
@@ -361,6 +449,8 @@ async def handle_choose_post(api_id: int, api_hash: str) -> None:
         fixed_reaction=fixed_reaction,
         category_key=category_key,
         excluded_keys=excluded_keys,
+        weighted_reactions=weighted_reactions,
+        use_proportions=use_proportions,
     )
 
 
@@ -370,11 +460,18 @@ async def _ask_remove_or_replace_options(
     preview_accounts: list[dict[str, Any]],
     preview_target: str | types.PeerChannel,
     preview_msg_id: int | None = None,
-) -> tuple[bool, str, types.TypeReaction | None, types.TypeReaction | None]:
+) -> tuple[
+    bool,
+    str,
+    types.TypeReaction | None,
+    types.TypeReaction | None,
+    list[tuple[types.TypeReaction, float]] | None,
+    bool,
+]:
     """
     Ask whether to remove all reactions, remove only a specific reaction,
-    or replace reactions (with random or a chosen reaction).
-    Returns (confirmed, action, match_reaction, replace_with_fixed).
+    or replace reactions (with random or chosen reactions / proportions).
+    Returns (confirmed, action, match_reaction, replace_with_fixed, weighted_reactions, use_proportions).
     """
     op = await questionary.select(
         "Что сделать с реакциями?",
@@ -390,10 +487,10 @@ async def _ask_remove_or_replace_options(
     ).ask_async()
 
     if op is None or op == "cancel":
-        return False, "remove", None, None
+        return False, "remove", None, None, None, False
 
     if op == "remove_all":
-        return True, "remove", None, None
+        return True, "remove", None, None, None, False
 
     console.print("[cyan]Загружаю доступные реакции канала...[/cyan]")
     custom_pool, standard_pool, custom_alts = await fetch_channel_reactions_preview(
@@ -407,7 +504,7 @@ async def _ask_remove_or_replace_options(
     choices = _build_reaction_choices(custom_pool, standard_pool, custom_alts)
     if not choices:
         console.print("[yellow]Не удалось загрузить реакции канала.[/yellow]")
-        return False, "remove", None, None
+        return False, "remove", None, None, None, False
 
     if op == "remove_specific":
         chosen_match = await questionary.select(
@@ -415,8 +512,8 @@ async def _ask_remove_or_replace_options(
             choices=choices,
         ).ask_async()
         if chosen_match is None:
-            return False, "remove", None, None
-        return True, "remove", chosen_match, None
+            return False, "remove", None, None, None, False
+        return True, "remove", chosen_match, None, None, False
 
     # op == "replace"
     which = await questionary.select(
@@ -427,7 +524,7 @@ async def _ask_remove_or_replace_options(
         ],
     ).ask_async()
     if which is None:
-        return False, "replace", None, None
+        return False, "replace", None, None, None, False
 
     match_reaction: types.TypeReaction | None = None
     if which == "specific":
@@ -436,28 +533,30 @@ async def _ask_remove_or_replace_options(
             choices=choices,
         ).ask_async()
         if match_reaction is None:
-            return False, "replace", None, None
+            return False, "replace", None, None, None, False
 
     replace_mode = await questionary.select(
         "На что заменить?",
         choices=[
             questionary.Choice("🎲 На случайную (из доступных в канале)", value="random"),
-            questionary.Choice("🎯 На конкретную реакцию (выбрать)", value="specific"),
+            questionary.Choice(
+                "🎯 На выбранные реакции (одну, несколько или по пропорциям)",
+                value="specific",
+            ),
         ],
     ).ask_async()
     if replace_mode is None:
-        return False, "replace", None, None
+        return False, "replace", None, None, None, False
 
-    replace_with_fixed: types.TypeReaction | None = None
-    if replace_mode == "specific":
-        replace_with_fixed = await questionary.select(
-            "Выберите новую реакцию:",
-            choices=choices,
-        ).ask_async()
-        if replace_with_fixed is None:
-            return False, "replace", None, None
+    if replace_mode == "random":
+        return True, "replace", match_reaction, None, None, False
 
-    return True, "replace", match_reaction, replace_with_fixed
+    dist_res = await _ask_multi_reaction_distribution(choices)
+    if dist_res is None:
+        return False, "replace", None, None, None, False
+
+    weighted_reactions, use_proportions = dist_res
+    return True, "replace", match_reaction, None, weighted_reactions, use_proportions
 
 
 async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
@@ -526,7 +625,7 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             return
 
         first_rec = records_to_clear[0]
-        ok, action, match_reaction, replace_with_fixed = await _ask_remove_or_replace_options(
+        ok, action, match_reaction, replace_with_fixed, weighted_reactions, use_proportions = await _ask_remove_or_replace_options(
             api_id=api_id,
             api_hash=api_hash,
             preview_accounts=preview_accs,
@@ -546,6 +645,8 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             action=action,
             match_reaction=match_reaction,
             replace_with_fixed=replace_with_fixed,
+            weighted_reactions=weighted_reactions,
+            use_proportions=use_proportions,
         )
         return
 
@@ -572,7 +673,7 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
 
     if parsed_post:
         target, msg_id = parsed_post
-        ok, action, match_reaction, replace_with_fixed = await _ask_remove_or_replace_options(
+        ok, action, match_reaction, replace_with_fixed, weighted_reactions, use_proportions = await _ask_remove_or_replace_options(
             api_id=api_id,
             api_hash=api_hash,
             preview_accounts=selected_accounts,
@@ -594,6 +695,8 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             action=action,
             match_reaction=match_reaction,
             replace_with_fixed=replace_with_fixed,
+            weighted_reactions=weighted_reactions,
+            use_proportions=use_proportions,
         )
     else:
         target = normalize_channel_link(raw_link)
@@ -610,7 +713,7 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             console.print("[yellow]Отменено.[/yellow]")
             return
 
-        ok, action, match_reaction, replace_with_fixed = await _ask_remove_or_replace_options(
+        ok, action, match_reaction, replace_with_fixed, weighted_reactions, use_proportions = await _ask_remove_or_replace_options(
             api_id=api_id,
             api_hash=api_hash,
             preview_accounts=selected_accounts,
@@ -631,6 +734,8 @@ async def handle_remove_reactions(api_id: int, api_hash: str) -> None:
             action=action,
             match_reaction=match_reaction,
             replace_with_fixed=replace_with_fixed,
+            weighted_reactions=weighted_reactions,
+            use_proportions=use_proportions,
         )
 
 
